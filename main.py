@@ -132,6 +132,51 @@ def contains_any(text: str, keywords) -> bool:
     return any(fold_fa(k) in t for k in keywords)
 
 
+def matched_keyword(text: str, keywords):
+    """First keyword that contains_any would match. Same fold + substring rules."""
+    t = fold_fa(text)
+    for k in keywords:
+        if fold_fa(k) in t:
+            return k
+    return None
+
+
+_DROP_COUNTS: dict[str, int] = {}
+
+
+def _drop(token: str, reason: str, **extra) -> None:
+    """Count and log a rejected candidate. Post id + reason only — no payloads or secrets."""
+    _DROP_COUNTS[reason] = _DROP_COUNTS.get(reason, 0) + 1
+    bits = " ".join(f"{k}={extra[k]!r}" for k in extra)
+    line = f"  [DROP] {token} {reason}"
+    if bits:
+        line = f"{line} {bits}"
+    print(line)
+
+
+def pagination_cursor(data: dict):
+    """Next-page cursor.
+
+    Older responses put last_post_date at the top level or on pagination.
+    Current Divar nests it at pagination.data.last_post_date. Page number
+    alone does not advance the feed, so the nested path has to be read.
+    Missing or non-dict nodes yield None (same as before when the key was absent).
+    """
+    if not isinstance(data, dict):
+        return None
+    if data.get("last_post_date"):
+        return data.get("last_post_date")
+    pagination = data.get("pagination")
+    if not isinstance(pagination, dict):
+        return None
+    if pagination.get("last_post_date"):
+        return pagination.get("last_post_date")
+    pdata = pagination.get("data")
+    if isinstance(pdata, dict):
+        return pdata.get("last_post_date")
+    return None
+
+
 def parse_int_fa(raw):
     if raw is None:
         return None
@@ -550,6 +595,7 @@ def is_owner_and_format(details: dict, cand: dict):
     """فقط personal + فیلتر سخت. خروجی: message تلگرام + panel_payload برای API."""
     we = details.get("webengage") or {}
     if we.get("business_type") != "personal":
+        _drop(cand["token"], "not_personal", business_type=we.get("business_type"))
         return None
 
     token = cand["token"]
@@ -561,13 +607,21 @@ def is_owner_and_format(details: dict, cand: dict):
     rows, features, desc = extract_rows_and_desc(details)
     haystack = f"{title} {desc} {' '.join(rows.values())}"
 
-    if contains_any(haystack, config.AGENCY_KEYWORDS):
+    agency_hit = matched_keyword(haystack, config.AGENCY_KEYWORDS)
+    if agency_hit:
+        _drop(token, "agency_keyword", keyword=agency_hit)
         return None
-    if contains_any(haystack, config.SEEKER_KEYWORDS):
+    seeker_hit = matched_keyword(haystack, config.SEEKER_KEYWORDS)
+    if seeker_hit:
+        _drop(token, "seeker_keyword", keyword=seeker_hit)
         return None
-    if contains_any(haystack, config.ROOMMATE_KEYWORDS):
+    roommate_hit = matched_keyword(haystack, config.ROOMMATE_KEYWORDS)
+    if roommate_hit:
+        _drop(token, "roommate_keyword", keyword=roommate_hit)
         return None
-    if contains_any(haystack, config.LIST_SKIP_KEYWORDS):
+    list_hit = matched_keyword(haystack, config.LIST_SKIP_KEYWORDS)
+    if list_hit:
+        _drop(token, "list_skip_keyword", keyword=list_hit)
         return None
 
     deal_type = map_deal_type(category)
@@ -739,6 +793,7 @@ def submit_to_panel(payload: dict) -> str:
 # ── main ──────────────────────────────────────────────────────────────
 
 async def run_scraper() -> None:
+    _DROP_COUNTS.clear()
     print(f"\n[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] شروع اسکرپ دیوار...")
     print(f"  گروه: {CHAT_ID}")
     print(f"  تاپیک فروش: {TOPIC_SELL_ID} | تاپیک اجاره: {TOPIC_RENT_ID}")
@@ -776,7 +831,7 @@ async def run_scraper() -> None:
                 print(f"     صفحه {page} خالی یا خطا داشت.")
                 break
 
-            last_post_date = data.get("last_post_date") or (data.get("pagination") or {}).get("last_post_date")
+            last_post_date = pagination_cursor(data)
             filtered = extract_candidates(data, cat["category"], cat["label"])
             print(f"     → {len(filtered)} آگهی بعد از فیلتر محله/لیست")
 
@@ -817,6 +872,12 @@ async def run_scraper() -> None:
         if cand["token"] in seen:
             continue
         details = fetch_post_details(cand["token"])
+        if not details:
+            _drop(cand["token"], "empty_details")
+            await asyncio.get_event_loop().run_in_executor(
+                None, _jittered_sleep, config.DELAY_BETWEEN_POSTS
+            )
+            continue
         formatted = is_owner_and_format(details, cand)
         if formatted:
             new_posts.append(formatted)
@@ -844,6 +905,11 @@ async def run_scraper() -> None:
 
     save_last_run(run_started)
     save_seen(seen)
+    if _DROP_COUNTS:
+        summary = " ".join(f"{k}={v}" for k, v in _DROP_COUNTS.items())
+    else:
+        summary = "none"
+    print(f"  [DROP SUMMARY] {summary}")
     print(f"  وضعیت ذخیره شد (last_run + {len(seen)} توکن)")
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] اسکرپ تمام شد.\n")
 
