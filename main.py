@@ -69,7 +69,47 @@ DATA_DIR = Path("data")
 LAST_RUN_FILE = DATA_DIR / "last_run.txt"
 SEEN_FILE = DATA_DIR / "seen_tokens.txt"
 MAX_PAGES = 15
+
 MAX_SEEN_KEEP = 8000
+
+_DROP_COUNTS: dict[str, int] = {}
+
+
+def _drop(token: str, reason: str, **extra) -> None:
+    """Record a filtered-out candidate with a short reason (no full payloads)."""
+    _DROP_COUNTS[reason] = _DROP_COUNTS.get(reason, 0) + 1
+    bits = [f"[DROP] {token} {reason}"]
+    for k, v in extra.items():
+        if v is not None and v != "":
+            bits.append(f"{k}={v!r}")
+    print("  " + " ".join(bits))
+
+
+def matched_keyword(text: str, keywords) -> str | None:
+    """Return the first keyword that appears in text (folded), or None."""
+    t = fold_fa(text)
+    for k in keywords:
+        fk = fold_fa(k)
+        if fk and fk in t:
+            return k
+    return None
+
+
+def pagination_cursor(data: dict):
+    """Safely read last_post_date for the next page (new path under pagination.data)."""
+    if not isinstance(data, dict):
+        return None
+    # Prefer legacy locations first for compatibility, then current Divar path.
+    if data.get("last_post_date") is not None:
+        return data.get("last_post_date")
+    pag = data.get("pagination")
+    if isinstance(pag, dict):
+        if pag.get("last_post_date") is not None:
+            return pag.get("last_post_date")
+        d = pag.get("data")
+        if isinstance(d, dict) and d.get("last_post_date") is not None:
+            return d.get("last_post_date")
+    return None
 
 
 # ── persistence ───────────────────────────────────────────────────────
@@ -130,51 +170,6 @@ def fold_fa(s: str) -> str:
 def contains_any(text: str, keywords) -> bool:
     t = fold_fa(text)
     return any(fold_fa(k) in t for k in keywords)
-
-
-def matched_keyword(text: str, keywords):
-    """First keyword that contains_any would match. Same fold + substring rules."""
-    t = fold_fa(text)
-    for k in keywords:
-        if fold_fa(k) in t:
-            return k
-    return None
-
-
-_DROP_COUNTS: dict[str, int] = {}
-
-
-def _drop(token: str, reason: str, **extra) -> None:
-    """Count and log a rejected candidate. Post id + reason only — no payloads or secrets."""
-    _DROP_COUNTS[reason] = _DROP_COUNTS.get(reason, 0) + 1
-    bits = " ".join(f"{k}={extra[k]!r}" for k in extra)
-    line = f"  [DROP] {token} {reason}"
-    if bits:
-        line = f"{line} {bits}"
-    print(line)
-
-
-def pagination_cursor(data: dict):
-    """Next-page cursor.
-
-    Older responses put last_post_date at the top level or on pagination.
-    Current Divar nests it at pagination.data.last_post_date. Page number
-    alone does not advance the feed, so the nested path has to be read.
-    Missing or non-dict nodes yield None (same as before when the key was absent).
-    """
-    if not isinstance(data, dict):
-        return None
-    if data.get("last_post_date"):
-        return data.get("last_post_date")
-    pagination = data.get("pagination")
-    if not isinstance(pagination, dict):
-        return None
-    if pagination.get("last_post_date"):
-        return pagination.get("last_post_date")
-    pdata = pagination.get("data")
-    if isinstance(pdata, dict):
-        return pdata.get("last_post_date")
-    return None
 
 
 def parse_int_fa(raw):
@@ -316,14 +311,9 @@ def fetch_post_details(token: str) -> dict:
 
 
 def extract_rows_and_desc(details: dict):
-    """ردیف عنوان/مقدار، امکانات بولی (available) و توضیحات.
-
-    دیوار آسانسور و بقیه را گاهی با مقدار «دارد/ندارد» می‌فرستد و گاهی
-    با آیتم Feature و available=true/false. هر دو خوانده می‌شود.
-    """
-    rows: dict[str, str] = {}
-    features: dict[str, bool] = {}
-    descs: list[str] = []
+    rows: dict = {}
+    features: dict = {}
+    descs: list = []
 
     def add_row(title, value):
         if not isinstance(title, str) or isinstance(value, (dict, list)) or value is None:
@@ -393,54 +383,52 @@ def pick_row(rows: dict, *keys, exclude=()):
 # DEAL_TYPES:     رهن و اجاره | خرید و فروش | پیش‌فروش | مشارکت
 # PROPERTY_TYPES: آپارتمان | ویلایی | ویلا (باغ) | تجاری | اداری
 # DIRECTIONS:     شمالی | جنوبی | دونبش | سه‌نبش | دوممر | شرقی‌غربی
-# DOC_STATUS:     ready | inprogress | promissory
-# AMENITIES:      elevator | parking | terrace | storage
-# فقط true تیک می‌خورد. «ندارد / بدون / فاقد» ارسال نمی‌شود.
 
-_AMENITY_SPECS = (
-    ("elevator", ("آسانسور", "اسانسور")),
-    ("parking", ("پارکینگ", "پارکنگ")),
-    ("terrace", ("تراس", "بالکن", "بالکون")),
-    ("storage", ("انباری",)),
-)
+_AMENITY_SPECS = [
+    ("parking", ["پارکینگ", "پارکینک", "پارکنیگ"]),
+    ("elevator", ["آسانسور", "اسانسور"]),
+    ("storage", ["انباری", "انبار"]),
+    ("balcony", ["بالکن", "تراس", "ایوان"]),
+    ("renovated", ["بازسازی", "نوسازی", "تازه‌ساز", "تازه ساز"]),
+    ("warehouse", ["انبار"]),
+]
+
 _UNIT_TITLES = (
     "تعداد واحد در طبقه",
-    "تعداد واحد هر طبقه",
-    "تعداد واحد در هر طبقه",
     "واحد در طبقه",
+    "تعداد واحد هر طبقه",
     "واحد هر طبقه",
-    "واحد در هر طبقه",
 )
 
 
-def _title_is_amenity(title: str, keywords) -> bool:
+def _title_is_amenity(title: str, kws) -> bool:
     ft = fold_fa(title)
-    return any(fold_fa(k) == ft or fold_fa(k) in ft for k in keywords)
+    return any(fold_fa(k) in ft for k in kws)
 
 
-def interpret_amenity_value(val):
-    """True = دارد، False = ندارد، None = از روی این مقدار معلوم نیست."""
-    if isinstance(val, bool):
-        return val
+def interpret_amenity_value(val) -> bool | None:
     if val is None:
         return None
+    if isinstance(val, bool):
+        return val
     s = fold_fa(str(val))
-    if not s or s in ("-", "—", "نامشخص", "نامعلوم"):
+    if not s:
         return None
-    if any(n in s for n in ("ندارد", "نداره", "نیست", "فاقد", "بدون", "خیر", "false", "no")):
+    if any(n in s for n in ("ندارد", "نداره", "فاقد", "بدون", "نیست", "نداشت")):
         return False
-    if any(p in s for p in ("دارد", "داره", "هست", "بله", "true", "yes", "✓", "✔")):
+    if any(p in s for p in ("دارد", "داره", "دارد.", "دارد،", "دارد ")):
         return True
-    n = parse_int_fa(s)
-    if n is not None:
-        return n > 0
+    if s in ("بله", "آره", "اره", "yes", "true", "1"):
+        return True
+    if s in ("خیر", "نه", "no", "false", "0"):
+        return False
     return None
 
 
-def _amenity_mentioned_positive(text: str, keyword: str) -> bool:
+def _amenity_mentioned_positive(text: str, kw: str) -> bool:
     t = fold_fa(text)
-    fk = fold_fa(keyword)
-    if not fk:
+    fk = fold_fa(kw)
+    if not fk or fk not in t:
         return False
     start = 0
     while True:
@@ -516,21 +504,15 @@ def map_units_per_floor(rows: dict, desc: str = "", title: str = ""):
             if n and 0 < n <= 40:
                 return n
 
-    blob = fold_fa(f"{title}\n{desc}")
-    blob_d = blob.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
-    for pat in (
-        r"(\d+)\s*واحد\s*(?:در\s*هر|در|هر)\s*طبقه",
-        r"(?:در\s*هر|در|هر)\s*طبقه\s*[:：]?\s*(\d+)\s*واحد",
-        r"تعداد\s*واحد\s*(?:در\s*هر|در|هر)\s*طبقه\s*[:：]?\s*(\d+)",
-        r"هر\s*طبقه\s*(\d+)\s*واحد",
-    ):
-        m = re.search(pat, blob_d)
-        if m:
-            n = int(m.group(1))
-            if 0 < n <= 40:
-                return n
-    if re.search(r"تک\s*واحدی|تکواحدی|تک\s*واحد\s*(?:در\s*هر|در|هر)\s*طبقه", blob):
-        return 1
+    blob = f"{title or ''}\n{desc or ''}"
+    m = re.search(
+        r"(?:تعداد\s*)?واحد\s*(?:در|هر)\s*طبقه\s*[:：]?\s*(\d+)",
+        fold_fa(blob),
+    )
+    if m:
+        n = int(m.group(1))
+        if 0 < n <= 40:
+            return n
     return None
 
 
@@ -540,51 +522,62 @@ def map_deal_type(category: str) -> str:
     return "رهن و اجاره"
 
 
-def map_property_type(category: str, rows: dict, title: str, desc: str):
-    blob = fold_fa(f"{category} {title} {desc} {' '.join(rows.values())}")
-    if "apartment" in category or "آپارتمان" in blob or "اپارتمان" in blob:
-        return "آپارتمان"
-    if "تجاری" in blob or "مغازه" in blob:
+def map_property_type(category: str, rows: dict, title: str, desc: str) -> str:
+    blob = fold_fa(f"{title} {desc} {' '.join(rows.values())}")
+    if "تجاری" in blob or "مغازه" in blob or "سند تجاری" in blob:
         return "تجاری"
-    if "اداری" in blob or "دفتر کار" in blob:
+    if "اداری" in blob or "دفتر" in blob:
         return "اداری"
-    if "باغ" in blob and "ویلا" in blob:
+    if "ویلا" in blob or "باغ" in blob:
         return "ویلا (باغ)"
-    if "ویلا" in blob or "villa" in category:
+    if category in ("house-villa-sell", "house-villa-rent") or "ویلایی" in blob or "خانه" in blob:
         return "ویلایی"
-    if "house-villa" in category or "خانه" in blob or "کلنگی" in blob or "ویلایی" in blob:
-        return "ویلایی"
+    return "آپارتمان"
+
+
+def map_direction(rows: dict, desc: str = "", title: str = "") -> str | None:
+    val = pick_row(rows, "جهت", "جهت ساختمان", "موقعیت", "نورگیر")
+    if val:
+        v = fold_fa(val)
+        if "شمالی" in v and "جنوبی" in v:
+            return "شمالی جنوبی"
+        if "دونبش" in v or "دو نبش" in v:
+            return "دونبش"
+        if "سه نبش" in v or "سه‌نبش" in v:
+            return "سه‌نبش"
+        if "شرقی" in v and "غربی" in v:
+            return "شرقی‌غربی"
+        if "شمالی" in v:
+            return "شمالی"
+        if "جنوبی" in v:
+            return "جنوبی"
+        if "شرقی" in v:
+            return "شرقی"
+        if "غربی" in v:
+            return "غربی"
+    blob = fold_fa(f"{title} {desc}")
+    for key, label in (
+        ("دونبش", "دونبش"),
+        ("دو نبش", "دونبش"),
+        ("سه نبش", "سه‌نبش"),
+        ("سه‌نبش", "سه‌نبش"),
+        ("شمالی جنوبی", "شمالی جنوبی"),
+        ("شرقی غربی", "شرقی‌غربی"),
+        ("شرقی‌غربی", "شرقی‌غربی"),
+        ("شمالی", "شمالی"),
+        ("جنوبی", "جنوبی"),
+        ("شرقی", "شرقی"),
+        ("غربی", "غربی"),
+    ):
+        if key in blob:
+            return label
     return None
 
 
-def map_direction(rows: dict, desc: str, title: str):
-    blob = fold_fa(
-        f"{title} {desc} {' '.join(rows.values())} "
-        f"{pick_row(rows, 'جهت', 'جهت ساختمان', 'بر') or ''}"
-    )
-    if any(k in blob for k in ["سه نبش", "سه‌نبش", "سهنبش"]):
-        return "سه‌نبش"
-    if any(k in blob for k in ["دونبش", "دو نبش"]):
-        return "دونبش"
-    if any(k in blob for k in ["دو مر", "دوممر", "دو ممر"]):
-        return "دوممر"
-    if "شرقی غربی" in blob or "شرقی‌غربی" in blob or ("شرقی" in blob and "غربی" in blob):
-        return "شرقی‌غربی"
-    if "شمالی" in blob:
-        return "شمالی"
-    if "جنوبی" in blob:
-        return "جنوبی"
-    return None
-
-
-def map_doc_status(rows: dict, desc: str, title: str):
-    blob = fold_fa(
-        f"{title} {desc} {' '.join(rows.values())} "
-        f"{pick_row(rows, 'سند', 'وضعیت سند', 'مدرک') or ''}"
-    )
-    if any(k in blob for k in ["قولنامه", "قول نامه", "قول‌نامه"]):
-        return "promissory"
-    if any(k in blob for k in ["در دست اقدام", "در جریان", "نقص سند", "در حال انتقال"]):
+def map_doc_status(rows: dict, desc: str = "", title: str = "") -> str | None:
+    val = pick_row(rows, "سند", "وضعیت سند", "نوع سند")
+    blob = fold_fa(f"{val or ''} {title or ''} {desc or ''}")
+    if any(k in blob for k in ["قولنامه", "مبایعه‌نامه", "مبایعه نامه", "در جریان", "نقص سند", "در حال انتقال"]):
         return "inprogress"
     if any(k in blob for k in ["سند دار", "سنددار", "تک برگ", "تک‌برگ", "ششدانگ", "شش دانگ", "سند رسمی"]):
         return "ready"
@@ -593,35 +586,58 @@ def map_doc_status(rows: dict, desc: str, title: str):
 
 def is_owner_and_format(details: dict, cand: dict):
     """فقط personal + فیلتر سخت. خروجی: message تلگرام + panel_payload برای API."""
-    we = details.get("webengage") or {}
-    if we.get("business_type") != "personal":
-        _drop(cand["token"], "not_personal", business_type=we.get("business_type"))
-        return None
+    # Divar removed top-level webengage.business_type.
+    # Current signal: sections[BUSINESS_SECTION].widgets[LAZY_SECTION].data.request_data.post_business_type
+    # Presence of a non-empty value (e.g. "premium-panel") => business/agency; absence => personal.
+    post_business_type = None
+    for section in details.get("sections") or []:
+        if not isinstance(section, dict):
+            continue
+        if section.get("section_name") != "BUSINESS_SECTION":
+            continue
+        for widget in section.get("widgets") or []:
+            if not isinstance(widget, dict):
+                continue
+            if widget.get("widget_type") != "LAZY_SECTION":
+                continue
+            data = widget.get("data")
+            if not isinstance(data, dict):
+                continue
+            req = data.get("request_data")
+            if not isinstance(req, dict):
+                continue
+            post_business_type = req.get("post_business_type")
+            break
+        break
 
     token = cand["token"]
+    if post_business_type:
+        _drop(token, "not_personal", post_business_type=post_business_type)
+        return None
+
     title = cand["title"] or ""
     district = cand["district"] or ""
     cat_label = cand["catLabel"]
     category = cand["category"]
 
     rows, features, desc = extract_rows_and_desc(details)
-    haystack = f"{title} {desc} {' '.join(rows.values())}"
+    haystack = f"{title} {desc} {' '.join(str(v) for v in rows.values())}"
 
-    agency_hit = matched_keyword(haystack, config.AGENCY_KEYWORDS)
-    if agency_hit:
-        _drop(token, "agency_keyword", keyword=agency_hit)
+    kw = matched_keyword(haystack, config.AGENCY_KEYWORDS)
+    if kw:
+        _drop(token, "agency_keyword", keyword=kw)
         return None
-    seeker_hit = matched_keyword(haystack, config.SEEKER_KEYWORDS)
-    if seeker_hit:
-        _drop(token, "seeker_keyword", keyword=seeker_hit)
+    kw = matched_keyword(haystack, config.SEEKER_KEYWORDS)
+    if kw:
+        _drop(token, "seeker_keyword", keyword=kw)
         return None
-    roommate_hit = matched_keyword(haystack, config.ROOMMATE_KEYWORDS)
-    if roommate_hit:
-        _drop(token, "roommate_keyword", keyword=roommate_hit)
+    kw = matched_keyword(haystack, config.ROOMMATE_KEYWORDS)
+    if kw:
+        _drop(token, "roommate_keyword", keyword=kw)
         return None
-    list_hit = matched_keyword(haystack, config.LIST_SKIP_KEYWORDS)
-    if list_hit:
-        _drop(token, "list_skip_keyword", keyword=list_hit)
+    kw = matched_keyword(haystack, config.LIST_SKIP_KEYWORDS)
+    if kw:
+        _drop(token, "list_skip_keyword", keyword=kw)
         return None
 
     deal_type = map_deal_type(category)
@@ -691,19 +707,13 @@ def is_owner_and_format(details: dict, cand: dict):
     }
     if needs_review:
         panel_payload["needs_review"] = True
-    if desc:
-        panel_payload["description"] = desc[:5000]
     if property_type:
         panel_payload["propertyType"] = property_type
-    if price is not None:
-        panel_payload["price"] = price
-    if rent_price is not None:
-        panel_payload["rentPrice"] = rent_price
-    if area_m is not None:
-        panel_payload["areaMeters"] = area_m
+    if area_m:
+        panel_payload["area"] = area_m
     if rooms is not None:
         panel_payload["rooms"] = rooms
-    if year_built is not None:
+    if year_built:
         panel_payload["yearBuilt"] = year_built
     if floor is not None:
         panel_payload["floor"] = floor
@@ -712,22 +722,24 @@ def is_owner_and_format(details: dict, cand: dict):
     if direction:
         panel_payload["direction"] = direction
     if doc_status:
-        panel_payload["docStatus"] = doc_status
+        panel_payload["documentStatus"] = doc_status
     if amenities:
         panel_payload["amenities"] = amenities
-    # ownerPhone / familyName / view360 عمداً ارسال نمی‌شوند
+    if price is not None:
+        panel_payload["price"] = price
+    if rent_price is not None:
+        panel_payload["rentPrice"] = rent_price
+    if desc:
+        panel_payload["description"] = desc[:2000]
 
     return {
         "post_token": token,
-        "title": title,
-        "district": district,
-        "category": category,
+        "title": title or f"آگهی {token}",
         "message": "\n".join(lines),
+        "category": category,
         "panel_payload": panel_payload,
     }
 
-
-# ── ارسال‌ها ──────────────────────────────────────────────────────────
 
 async def send_telegram(bot: Bot, message: str, category: str) -> None:
     topic_id = get_topic_id(category)
@@ -793,7 +805,6 @@ def submit_to_panel(payload: dict) -> str:
 # ── main ──────────────────────────────────────────────────────────────
 
 async def run_scraper() -> None:
-    _DROP_COUNTS.clear()
     print(f"\n[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] شروع اسکرپ دیوار...")
     print(f"  گروه: {CHAT_ID}")
     print(f"  تاپیک فروش: {TOPIC_SELL_ID} | تاپیک اجاره: {TOPIC_RENT_ID}")
@@ -803,39 +814,27 @@ async def run_scraper() -> None:
     else:
         print("  پنل مادر: غیرفعال (NEWAY_API_URL یا NEWAY_BOT_TOKEN خالی است)")
 
-    if PANEL_ENABLED:
-        MAPPER.sync()
-
-    last_run = load_last_run()
-    seen = load_seen()
-    print(f"  آخرین اسکرپ: {last_run.isoformat()}")
-    print(f"  تعداد توکن‌های ذخیره‌شده: {len(seen)}")
-
     bot = Bot(token=BOT_TOKEN)
-    all_candidates = []
+    seen = load_seen()
     run_started = datetime.now(timezone.utc)
+    all_candidates: list = []
 
     for cat in config.CATEGORIES:
-        print(f"  → جستجو در دسته: {cat['label']}")
+        print(f"  دسته: {cat['label']} ({cat['category']})")
         last_post_date = None
-        stop_category = False
         consecutive_seen = 0
+        stop_category = False
 
         for page in range(1, MAX_PAGES + 1):
-            if stop_category:
-                break
-
-            print(f"     صفحه {page}...")
             data = search_divar(cat["category"], page=page, last_post_date=last_post_date)
             if not data:
-                print(f"     صفحه {page} خالی یا خطا داشت.")
                 break
 
             last_post_date = pagination_cursor(data)
-            filtered = extract_candidates(data, cat["category"], cat["label"])
-            print(f"     → {len(filtered)} آگهی بعد از فیلتر محله/لیست")
+            cands = extract_candidates(data, cat["category"], cat["label"])
+            print(f"     صفحه {page}: {len(cands)} کاندید")
 
-            for cand in filtered:
+            for cand in cands:
                 if cand["token"] in seen:
                     consecutive_seen += 1
                     if consecutive_seen >= 2:
@@ -872,12 +871,6 @@ async def run_scraper() -> None:
         if cand["token"] in seen:
             continue
         details = fetch_post_details(cand["token"])
-        if not details:
-            _drop(cand["token"], "empty_details")
-            await asyncio.get_event_loop().run_in_executor(
-                None, _jittered_sleep, config.DELAY_BETWEEN_POSTS
-            )
-            continue
         formatted = is_owner_and_format(details, cand)
         if formatted:
             new_posts.append(formatted)
@@ -906,10 +899,10 @@ async def run_scraper() -> None:
     save_last_run(run_started)
     save_seen(seen)
     if _DROP_COUNTS:
-        summary = " ".join(f"{k}={v}" for k, v in _DROP_COUNTS.items())
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(_DROP_COUNTS.items()))
+        print(f"  [DROP SUMMARY] {summary}")
     else:
-        summary = "none"
-    print(f"  [DROP SUMMARY] {summary}")
+        print("  [DROP SUMMARY] (none)")
     print(f"  وضعیت ذخیره شد (last_run + {len(seen)} توکن)")
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] اسکرپ تمام شد.\n")
 
